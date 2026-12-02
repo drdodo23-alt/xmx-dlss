@@ -79,7 +79,7 @@ inline D3D12_RESOURCE_BARRIER Transition(ID3D12Resource* resource, D3D12_RESOURC
 
 // Both resources are back in their states afterwards.
 inline void Copy(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* destination, D3D12_RESOURCE_STATES destinationState,
-	ID3D12Resource* source, D3D12_RESOURCE_STATES sourceState)
+	ID3D12Resource* source, D3D12_RESOURCE_STATES sourceState, const D3D12_BOX* region = nullptr)
 {
 	if (destination == source)
 		return;
@@ -93,7 +93,18 @@ inline void Copy(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* destination
 
 	if (count)
 		cmdList->ResourceBarrier(count, barriers);
-	cmdList->CopyResource(destination, source);
+	if (region)
+	{
+		D3D12_TEXTURE_COPY_LOCATION dst{};
+		dst.pResource = destination;
+		dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+		D3D12_TEXTURE_COPY_LOCATION src{};
+		src.pResource = source;
+		src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+		cmdList->CopyTextureRegion(&dst, region->left, region->top, 0, &src, region);
+	}
+	else
+		cmdList->CopyResource(destination, source);
 	for (UINT i = 0; i < count; ++i)
 		std::swap(barriers[i].Transition.StateBefore, barriers[i].Transition.StateAfter);
 	if (count)
