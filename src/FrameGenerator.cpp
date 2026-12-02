@@ -171,19 +171,21 @@ static void MakeReadableDepth(D3D12_RESOURCE_DESC& desc)
 	}
 }
 
-// Copies source into copy, (re)created when the source changes, the copy is left in XeFGInputState
-static bool Capture(ID3D12Device* device, ID3D12GraphicsCommandList* cmdList, ID3D12Resource* source,
-	D3D12_RESOURCE_STATES sourceState, ComPtr<ID3D12Resource>& copy, const char* purpose, bool isDepth = false)
+static bool SameTextureShape(const D3D12_RESOURCE_DESC& a, const D3D12_RESOURCE_DESC& b)
 {
-	if (!source)
-	{
-		if (copy)
-			DeferredDestroy::Add(std::make_shared<ComPtr<ID3D12Resource>>(std::move(copy)));
-		return false;
-	}
+	return a.Dimension == b.Dimension && a.Width == b.Width && a.Height == b.Height &&
+		a.DepthOrArraySize == b.DepthOrArraySize && a.MipLevels == b.MipLevels &&
+		a.SampleDesc.Count == b.SampleDesc.Count && a.SampleDesc.Quality == b.SampleDesc.Quality;
+}
 
-	auto desc = source->GetDesc();
+static bool SameTextureDescription(const D3D12_RESOURCE_DESC& a, const D3D12_RESOURCE_DESC& b)
+{
+	return SameTextureShape(a, b) && a.Format == b.Format && a.Layout == b.Layout && a.Flags == b.Flags;
+}
 
+// Prepare a private texture that XeFG can read after the caller reuses its input.
+bool FrameGenerator::PrepareCapture(D3D12_RESOURCE_DESC desc, CapturedInput& input, const char* purpose, bool isDepth)
+{
 	// The copy only ever rests in XeFGInputState and gets read through an SRV, so none of the source's flags are
 	// needed. Inheriting them can make CreateCommittedResource reject the desc: ALLOW_CROSS_ADAPTER needs a cross
 	// adapter heap, ALLOW_SIMULTANEOUS_ACCESS can't be combined with a depth resource, and ALLOW_UNORDERED_ACCESS
@@ -194,28 +196,53 @@ static bool Capture(ID3D12Device* device, ID3D12GraphicsCommandList* cmdList, ID
 	if (isDepth)
 		MakeReadableDepth(desc);
 
-	if (copy)
+	if (input.texture && !SameTextureDescription(input.desc, desc))
 	{
-		auto copyDesc = copy->GetDesc();
-
 		// The old one can still be in use by the GPU
-		if (copyDesc.Dimension != desc.Dimension || copyDesc.Width != desc.Width || copyDesc.Height != desc.Height ||
-			copyDesc.DepthOrArraySize != desc.DepthOrArraySize || copyDesc.MipLevels != desc.MipLevels ||
-			copyDesc.Format != desc.Format || copyDesc.SampleDesc.Count != desc.SampleDesc.Count ||
-			copyDesc.SampleDesc.Quality != desc.SampleDesc.Quality || copyDesc.Layout != desc.Layout ||
-			copyDesc.Flags != desc.Flags)
-		{
-			DeferredDestroy::Add(std::make_shared<ComPtr<ID3D12Resource>>(std::move(copy)));
-		}
+		DeferredDestroy::Add(std::make_shared<ComPtr<ID3D12Resource>>(std::move(input.texture)));
 	}
 
-	if (!copy)
-		copy = CreateTexture(device, desc, XeFGInputState, L"dlssg-to-xefg input copy", purpose);
+	if (!input.texture)
+		input.texture = CreateTexture(device.Get(), desc, XeFGInputState, L"dlssg-to-xefg input copy", purpose);
 
-	if (!copy)
+	if (!input.texture)
 		return false;
 
-	Copy(cmdList, copy.Get(), XeFGInputState, source, sourceState);
+	input.desc = desc;
+	return true;
+}
+
+struct InputCopy
+{
+	ID3D12Resource* source;
+	ID3D12Resource* destination;
+	D3D12_RESOURCE_STATES sourceState;
+};
+
+// Capture back buffer, depth, motion, and optional HUD-less color with two barrier calls.
+static bool CopyInputs(ID3D12GraphicsCommandList* cmdList, const std::array<InputCopy, 4>& inputs, size_t count)
+{
+	std::array<D3D12_RESOURCE_BARRIER, 8> barriers{};
+	UINT barrierCount = 0;
+	for (size_t i = 0; i < count; ++i)
+	{
+		const auto& input = inputs[i];
+		const auto prior = std::find_if(inputs.begin(), inputs.begin() + i,
+			[&input](const InputCopy& copy) { return copy.source == input.source; });
+		if (prior == inputs.begin() + i)
+			barriers[barrierCount++] = Transition(input.source, input.sourceState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+		else if (prior->sourceState != input.sourceState)
+			return false;
+
+		barriers[barrierCount++] = Transition(input.destination, XeFGInputState, D3D12_RESOURCE_STATE_COPY_DEST);
+	}
+
+	cmdList->ResourceBarrier(barrierCount, barriers.data());
+	for (size_t i = 0; i < count; ++i)
+		cmdList->CopyResource(inputs[i].destination, inputs[i].source);
+	for (UINT i = 0; i < barrierCount; ++i)
+		std::swap(barriers[i].Transition.StateBefore, barriers[i].Transition.StateAfter);
+	cmdList->ResourceBarrier(barrierCount, barriers.data());
 	return true;
 }
 
@@ -582,21 +609,21 @@ bool FrameGenerator::CreateContext()
 	return true;
 }
 
-void FrameGenerator::CaptureRealFrame(ID3D12GraphicsCommandList* cmdList, const NGXParameter& params)
+void FrameGenerator::CaptureRealFrame(ID3D12GraphicsCommandList* cmdList, const NGXParameter& params,
+	ID3D12Resource* backbuffer, const D3D12_RESOURCE_DESC& outputDesc)
 {
 	static bool warnedCameraMotion = false;
 	if (params.GetOr<uint32_t>("DLSSG.CameraMotionIncluded", 1) == 0 && !std::exchange(warnedCameraMotion, true))
 		Log::Warn("DLSSG.CameraMotionIncluded is 0, the camera's motion is missing from the motion vectors");
 
-	auto backbuffer = params.GetOr<ID3D12Resource*>("DLSSG.Backbuffer", nullptr);
-	auto hudless = Plugin::options.hudlessUi ? params.GetOr<ID3D12Resource*>("DLSSG.HUDLess", nullptr) : nullptr;
+	const bool useHudless = Plugin::options.hudlessUi;
+	auto hudless = useHudless ? params.GetOr<ID3D12Resource*>("DLSSG.HUDLess", nullptr) : nullptr;
 	// A back buffer alias still contains the HUD, so it cannot be used as clean scene color.
 	if (hudless == backbuffer)
 		hudless = nullptr;
 
 	auto depth = params.GetOr<ID3D12Resource*>("DLSSG.Depth", nullptr);
 	auto mvecs = params.GetOr<ID3D12Resource*>("DLSSG.MVecs", nullptr);
-	auto output = params.GetOr<ID3D12Resource*>("DLSSG.OutputInterpolated", nullptr);
 
 	const bool depthInverted = params.GetOr<uint32_t>("DLSSG.DepthInverted", 0) != 0;
 
@@ -606,16 +633,46 @@ void FrameGenerator::CaptureRealFrame(ID3D12GraphicsCommandList* cmdList, const 
 	const auto hudlessDesc = hudless ? hudless->GetDesc() : D3D12_RESOURCE_DESC{};
 	const auto backbufferFormat = TypedFormat(backbufferDesc.Format);
 	const auto hudlessFormat = TypedFormat(hudlessDesc.Format);
+	const auto backbufferRegion = Subrect(params, backbufferDesc,
+		"DLSSG.BackbufferSubrectBaseX", "DLSSG.BackbufferSubrectBaseY",
+		"DLSSG.BackbufferSubrectWidth", "DLSSG.BackbufferSubrectHeight");
+	xefgd_resource_t hudlessRegion{};
+	if (hudless)
+		hudlessRegion = Subrect(params, hudlessDesc,
+			"DLSSG.HUDLessSubrectBaseX", "DLSSG.HUDLessSubrectBaseY",
+			"DLSSG.HUDLessSubrectWidth", "DLSSG.HUDLessSubrectHeight");
+
+	const bool usableHudless = hudless && hudlessFormat == backbufferFormat &&
+		RegionFits(hudlessRegion, hudlessDesc) &&
+		hudlessRegion.size.x == backbufferRegion.size.x && hudlessRegion.size.y == backbufferRegion.size.y;
+	const auto observedUiMode = usableHudless ? XEFGD_UI_MODE_BACKBUFFER_HUDLESS : XEFGD_UI_MODE_AUTO;
 
 	Settings wanted;
-	auto outputDesc = output->GetDesc();
 	wanted.width = (uint32_t)outputDesc.Width;
 	wanted.height = outputDesc.Height;
 	wanted.format = TypedFormat(outputDesc.Format);
 	wanted.initFlags = (depthInverted ? XEFGD_INIT_FLAG_INVERTED_DEPTH : 0) |
 		(params.GetOr<uint32_t>("DLSSG.MvecJittered", 0) ? XEFGD_INIT_FLAG_JITTERED_MV : 0);
-	wanted.uiMode = hudless ? XEFGD_UI_MODE_BACKBUFFER_HUDLESS : XEFGD_UI_MODE_AUTO;
+	wanted.uiMode = observedUiMode;
 	wanted.model = PickModel(device.Get());
+
+	// Games can omit or replace one HUD-less tag during a transition. Hold the existing
+	// context for two such batches so an isolated bad tag doesn't recreate it.
+	if (!useHudless || (!context && !createFailed) || observedUiMode == settings.uiMode)
+		hudlessChangeFrames = 0;
+	else
+	{
+		hudlessChangeFrames = std::min(hudlessChangeFrames + 1, 3u);
+		if (hudlessChangeFrames < 3)
+			wanted.uiMode = settings.uiMode;
+	}
+
+	if (wanted.uiMode == XEFGD_UI_MODE_BACKBUFFER_HUDLESS && !usableHudless)
+	{
+		++timing.hudlessMisses;
+		DiscardPair();
+		return;
+	}
 
 	// The menu path can change without a context change: XMX Port and CUDA both run the ported model (16), only the
 	// route that executes its programs differs. Log the switch, and say whether it took effect below
@@ -631,8 +688,26 @@ void FrameGenerator::CaptureRealFrame(ID3D12GraphicsCommandList* cmdList, const 
 		createFailed = false;
 	}
 
+	if (wanted != settings || (!context && !createFailed))
+	{
+		// Repeated changes can leave several 4K contexts pending cleanup at once.
+		const auto now = Clock::now();
+		const auto oldest = contextAttempts[nextContextAttempt];
+		if (oldest != Clock::time_point{} && now - oldest < std::chrono::seconds(2))
+		{
+			++timing.deferredContexts;
+			DiscardPair();
+			return;
+		}
+		contextAttempts[nextContextAttempt] = now;
+		nextContextAttempt = (nextContextAttempt + 1) % contextAttempts.size();
+	}
+
 	if (wanted != settings)
 	{
+		if (wanted.uiMode != settings.uiMode)
+			hudlessChangeFrames = 0;
+
 		// Logged whenever the formats change, they decide whether XeFG's HDR path can work at all: HDR10 is
 		// R10G10B10A2_UNORM, scRGB is FP16 and unsupported, and the HDR inputs must all share one format
 		const auto describe = [](const char* name, DXGI_FORMAT format)
@@ -645,13 +720,12 @@ void FrameGenerator::CaptureRealFrame(ID3D12GraphicsCommandList* cmdList, const 
 
 		Log::Info("HDR formats, {}; {}; {}", describe("back buffer", backbufferFormat), describe("HUD-less", hudlessFormat),
 			describe("output", wanted.format));
+		if (hudless && !usableHudless)
+			Log::Warn("HUD-less texture ignored: format or active area differs from the back buffer");
 
 		if (backbufferFormat == DXGI_FORMAT_R16G16B16A16_FLOAT)
 			Log::Warn("FP16 (R16G16B16A16_FLOAT) is scRGB HDR, which XeFG doesn't support. Use HDR10 "
 				"(R10G10B10A2_UNORM) or turn HDR off, otherwise frame generation can fail or show wrong colors");
-		else if (hudlessFormat != DXGI_FORMAT_UNKNOWN && hudlessFormat != backbufferFormat)
-			Log::Warn("HUD-less color is {}, but the back buffer is {}, XeFG's HDR path needs every input in the same "
-				"HDR10 format", FormatName(hudlessFormat), FormatName(backbufferFormat));
 
 		settings = wanted;
 		createFailed = false;
@@ -690,32 +764,21 @@ void FrameGenerator::CaptureRealFrame(ID3D12GraphicsCommandList* cmdList, const 
 	auto& frame = context->frames[context->current];
 	auto& previous = context->frames[context->current ^ 1];
 
-	bool captured = Capture(device.Get(), cmdList, backbuffer, BackbufferState, frame.backbuffer, "Backbuffer");
-	captured &= Capture(device.Get(), cmdList, depth, InputState, frame.depth, "Depth copy", true);
-	captured &= Capture(device.Get(), cmdList, mvecs, InputState, frame.mvecs, "MVecs copy");
-	const bool capturedHudless = Capture(device.Get(), cmdList, hudless, InputState, frame.hudless, "HUDLess copy");
-	captured &= !hudless || capturedHudless;
+	const bool captureHudless = settings.uiMode == XEFGD_UI_MODE_BACKBUFFER_HUDLESS;
 
 	auto& data = frame.data;
 	data = {};
 
-	if (captured)
-	{
-		data.backBuffer = Subrect(params, backbufferDesc,
-			"DLSSG.BackbufferSubrectBaseX", "DLSSG.BackbufferSubrectBaseY",
-			"DLSSG.BackbufferSubrectWidth", "DLSSG.BackbufferSubrectHeight");
-		data.depth = Subrect(params, depthDesc,
-			"DLSSG.DepthSubrectBaseX", "DLSSG.DepthSubrectBaseY",
-			"DLSSG.DepthSubrectWidth", "DLSSG.DepthSubrectHeight");
-		data.motionVectors = Subrect(params, motionDesc,
-			"DLSSG.MVecsSubrectBaseX", "DLSSG.MVecsSubrectBaseY",
-			"DLSSG.MVecsSubrectWidth", "DLSSG.MVecsSubrectHeight");
+	data.backBuffer = backbufferRegion;
+	data.depth = Subrect(params, depthDesc,
+		"DLSSG.DepthSubrectBaseX", "DLSSG.DepthSubrectBaseY",
+		"DLSSG.DepthSubrectWidth", "DLSSG.DepthSubrectHeight");
+	data.motionVectors = Subrect(params, motionDesc,
+		"DLSSG.MVecsSubrectBaseX", "DLSSG.MVecsSubrectBaseY",
+		"DLSSG.MVecsSubrectWidth", "DLSSG.MVecsSubrectHeight");
 
-		if (hudless)
-			data.hudlessColor = Subrect(params, hudlessDesc,
-				"DLSSG.HUDLessSubrectBaseX", "DLSSG.HUDLessSubrectBaseY",
-				"DLSSG.HUDLessSubrectWidth", "DLSSG.HUDLessSubrectHeight");
-	}
+	if (captureHudless)
+		data.hudlessColor = hudlessRegion;
 
 	// The outputs are full size, XeFG writes its region at the back buffer's offset to keep letterboxing aligned
 	std::ranges::fill(context->outputBases, data.backBuffer.base);
@@ -738,10 +801,26 @@ void FrameGenerator::CaptureRealFrame(ID3D12GraphicsCommandList* cmdList, const 
 	const bool reset = params.GetOr<uint32_t>("DLSSG.Reset", 0) != 0;
 	data.resetHistory = reset;
 
-	const bool validInputs = captured && std::isfinite(scaleX) && std::isfinite(scaleY) &&
+	const bool validMetadata = std::isfinite(scaleX) && std::isfinite(scaleY) &&
+		std::isfinite(data.jitterOffset[0]) && std::isfinite(data.jitterOffset[1]) &&
 		RegionFits(data.backBuffer, backbufferDesc) && RegionFits(data.backBuffer, outputDesc) &&
 		RegionFits(data.depth, depthDesc) && RegionFits(data.motionVectors, motionDesc) &&
-		(!hudless || RegionFits(data.hudlessColor, hudlessDesc));
+		(!captureHudless || usableHudless);
+	bool validInputs = false;
+	if (validMetadata &&
+		PrepareCapture(backbufferDesc, frame.backbuffer, "Backbuffer") &&
+		PrepareCapture(depthDesc, frame.depth, "Depth copy", true) &&
+		PrepareCapture(motionDesc, frame.mvecs, "MVecs copy") &&
+		(!captureHudless || PrepareCapture(hudlessDesc, frame.hudless, "HUDLess copy")))
+	{
+		const std::array<InputCopy, 4> inputs{{
+			{ backbuffer, frame.backbuffer.texture.Get(), BackbufferState },
+			{ depth, frame.depth.texture.Get(), InputState },
+			{ mvecs, frame.mvecs.texture.Get(), InputState },
+			{ hudless, frame.hudless.texture.Get(), InputState },
+		}};
+		validInputs = CopyInputs(cmdList, inputs, captureHudless ? inputs.size() : inputs.size() - 1);
+	}
 	// Periodic snapshots are useful when visual artifacts do not trigger provider warnings.
 	if (context->captures++ % 300 == 0 || context->lastInputsValid != validInputs)
 	{
@@ -752,21 +831,26 @@ void FrameGenerator::CaptureRealFrame(ID3D12GraphicsCommandList* cmdList, const 
 		LogRegion("interpolated output", data.backBuffer, outputDesc);
 		LogRegion("depth", data.depth, depthDesc);
 		LogRegion("motion vectors", data.motionVectors, motionDesc);
-		if (hudless)
+		if (captureHudless)
 			LogRegion("HUD-less", data.hudlessColor, hudlessDesc);
 	}
 	context->lastInputsValid = validInputs;
 
-	// XeFG needs both frames to have hudless or neither
-	const bool compatibleHistory = validInputs && previous.valid && !reset &&
-		(frame.hudless != nullptr) == (previous.hudless != nullptr);
+	const bool compatibleHistory = validInputs && previous.valid && !reset;
 	const bool matchingRegions = compatibleHistory && SameRegion(previous.data.backBuffer, data.backBuffer) &&
 		SameRegion(previous.data.depth, data.depth) && SameRegion(previous.data.motionVectors, data.motionVectors) &&
-		(!frame.hudless || SameRegion(previous.data.hudlessColor, data.hudlessColor));
+		(!captureHudless || SameRegion(previous.data.hudlessColor, data.hudlessColor));
+	const bool matchingTextures = matchingRegions &&
+		SameTextureDescription(previous.backbuffer.desc, frame.backbuffer.desc) &&
+		SameTextureDescription(previous.depth.desc, frame.depth.desc) &&
+		SameTextureDescription(previous.mvecs.desc, frame.mvecs.desc) &&
+		(!captureHudless || SameTextureDescription(previous.hudless.desc, frame.hudless.desc));
 	if (compatibleHistory && !matchingRegions)
 		++timing.regionChanges;
+	if (matchingRegions && !matchingTextures)
+		++timing.inputChanges;
 
-	context->pairValid = matchingRegions;
+	context->pairValid = matchingTextures;
 	frame.valid = validInputs;
 }
 
@@ -783,31 +867,48 @@ FrameGenerator::InterpolateResult FrameGenerator::Interpolate(ID3D12GraphicsComm
 		return InterpolateResult::Skipped;
 	}
 
-	outputDesc.Format = settings.format;
+	outputDesc.Format = TypedFormat(outputDesc.Format);
+	if (outputDesc.Width != settings.width || outputDesc.Height != settings.height ||
+		outputDesc.Format != settings.format || outputDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+		outputDesc.SampleDesc.Count != 1)
+	{
+		context->pairValid = false;
+		return InterpolateResult::Skipped;
+	}
+
 	outputDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
 	// The game's output can live in a layout a committed UAV texture can't use
 	outputDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-
-	for (uint32_t i = 0; i < frameCount; i++)
+	if (context->outputs[0] && !SameTextureDescription(context->outputDesc, outputDesc))
 	{
-		if (!context->outputs[i])
-			context->outputs[i] = CreateTexture(device.Get(), outputDesc, OutputState, L"dlssg-to-xefg output",
-				"XeFG output");
+		context->pairValid = false;
+		return InterpolateResult::Skipped;
+	}
 
-		if (!context->outputs[i])
+	if (frameIndex == 1)
+	{
+		context->outputDesc = outputDesc;
+		for (uint32_t i = 0; i < frameCount; i++)
 		{
-			context->pairValid = false;
-			return InterpolateResult::Failed;
+			if (!context->outputs[i])
+				context->outputs[i] = CreateTexture(device.Get(), outputDesc, OutputState, L"dlssg-to-xefg output",
+					"XeFG output");
+
+			if (!context->outputs[i])
+			{
+				context->pairValid = false;
+				return InterpolateResult::Failed;
+			}
 		}
 	}
 
-	auto fill = [this](const Frame& frame, xefgd_frame_t& out)
+	auto fill = [](const Frame& frame, xefgd_frame_t& out)
 		{
 			out = frame.data;
-			out.backBuffer.pResource = frame.backbuffer.Get();
-			out.depth.pResource = frame.depth.Get();
-			out.motionVectors.pResource = frame.mvecs.Get();
-			out.hudlessColor.pResource = frame.hudless.Get();
+			out.backBuffer.pResource = frame.backbuffer.texture.Get();
+			out.depth.pResource = frame.depth.texture.Get();
+			out.motionVectors.pResource = frame.mvecs.texture.Get();
+			out.hudlessColor.pResource = frame.hudless.texture.Get();
 		};
 
 	xefgd_exec_params_t params{};
@@ -850,14 +951,20 @@ FrameGenerator::InterpolateResult FrameGenerator::Interpolate(ID3D12GraphicsComm
 	return InterpolateResult::Failed;
 }
 
-void FrameGenerator::InvalidateHistory()
+void FrameGenerator::DiscardPair()
 {
-	timing = {};
 	if (context)
 	{
 		context->pairValid = false;
 		context->frames[context->current].valid = false;
 	}
+}
+
+void FrameGenerator::InvalidateHistory()
+{
+	DiscardPair();
+	timing = {};
+	hudlessChangeFrames = 0;
 }
 
 void FrameGenerator::RecordTiming(Clock::time_point start, bool newBatch, InterpolateResult result)
@@ -879,6 +986,7 @@ void FrameGenerator::RecordTiming(Clock::time_point start, bool newBatch, Interp
 		if (timing.previousBatch != Clock::time_point{})
 		{
 			const double interval = Milliseconds(start - timing.previousBatch).count();
+			recentBatchIntervals[timing.batchIntervals++ % recentBatchIntervals.size()] = interval;
 			timing.batchMinMs = timing.batchMinMs == 0.0 ? interval : std::min(timing.batchMinMs, interval);
 			timing.batchMaxMs = std::max(timing.batchMaxMs, interval);
 		}
@@ -890,10 +998,20 @@ void FrameGenerator::RecordTiming(Clock::time_point start, bool newBatch, Interp
 	if (seconds < 5.0)
 		return;
 
+	const size_t samples = std::min<size_t>(timing.batchIntervals, recentBatchIntervals.size());
+	const auto firstInterval = recentBatchIntervals.begin();
+	std::sort(firstInterval, firstInterval + samples);
+	const auto percentile = [this, samples](size_t percent)
+		{
+			return samples ? recentBatchIntervals[(samples * percent + 99) / 100 - 1] : 0.0;
+		};
 	Log::Info("FG timing (CPU submission): {:.1f}s, batch FPS={:.1f}, generated output FPS={:.1f}, fallback outputs={}, region changes={}, "
-		"batch interval min/max={:.2f}/{:.2f} ms, Evaluate recording mean/max={:.2f}/{:.2f} ms",
+		"input texture changes={}, HUD-less misses={}, deferred context builds={}, "
+		"batch interval min/p95/p99/max={:.2f}/{:.2f}/{:.2f}/{:.2f} ms ({} samples), Evaluate recording mean/max={:.2f}/{:.2f} ms",
 		seconds, timing.batches / seconds, timing.generated / seconds, timing.fallback, timing.regionChanges,
-		timing.batchMinMs, timing.batchMaxMs, timing.recordTotalMs / timing.calls, timing.recordMaxMs);
+		timing.inputChanges, timing.hudlessMisses, timing.deferredContexts,
+		timing.batchMinMs, percentile(95), percentile(99), timing.batchMaxMs, samples,
+		timing.recordTotalMs / timing.calls, timing.recordMaxMs);
 	const auto previousBatch = timing.previousBatch;
 	timing = {};
 	timing.windowStart = start;
@@ -935,10 +1053,11 @@ NGXResult FrameGenerator::Evaluate(ID3D12GraphicsCommandList* cmdList, const NGX
 	// 1 based index of the generated frame and the number of generated frames between two real frames
 	const uint32_t frameCount = std::clamp(params.GetOr<uint32_t>("DLSSG.MultiFrameCount", 1), 1u, MaxFrames);
 	const uint32_t frameIndex = std::clamp(params.GetOr<uint32_t>("DLSSG.MultiFrameIndex", 1), 1u, frameCount);
+	const auto outputDesc = output->GetDesc();
 
 	if (frameIndex == 1)
 	{
-		CaptureRealFrame(cmdList, params);
+		CaptureRealFrame(cmdList, params, backbuffer, outputDesc);
 		if (context)
 		{
 			context->batchFrameCount = frameCount;
@@ -949,7 +1068,7 @@ NGXResult FrameGenerator::Evaluate(ID3D12GraphicsCommandList* cmdList, const NGX
 			CurrentNetwork(settings.model), context == nullptr, settings.format == DXGI_FORMAT_R16G16B16A16_FLOAT });
 	}
 
-	const auto result = Interpolate(cmdList, output->GetDesc(), frameIndex, frameCount);
+	const auto result = Interpolate(cmdList, outputDesc, frameIndex, frameCount);
 
 	// A few frames after the path or context changed, say whether the tensor-core route is actually the one running
 	if (result == InterpolateResult::Interpolated && UseCuda(settings.model) && !routeReported && ++routeFrames >= 8)
@@ -965,11 +1084,36 @@ NGXResult FrameGenerator::Evaluate(ID3D12GraphicsCommandList* cmdList, const NGX
 				route.binds, route.layers);
 	}
 
-	// Without a usable pair (first frame, reset) the real frame is shown again, that's not an error
-	if (result == InterpolateResult::Interpolated)
-		Copy(cmdList, output, OutputState, context->outputs[frameIndex - 1].Get(), OutputState);
-	else
+	const auto* region = result == InterpolateResult::Interpolated ?
+		&context->frames[context->current].data.backBuffer : nullptr;
+	const bool partial = region && (region->base.x != 0 || region->base.y != 0 ||
+		region->size.x != outputDesc.Width || region->size.y != outputDesc.Height);
+	if (!region || partial)
+	{
+		// Use the real frame as a fallback and to fill pixels outside a partial output.
+		const auto backbufferDesc = backbuffer->GetDesc();
+		if (!SameTextureShape(backbufferDesc, outputDesc) ||
+			TypedFormat(backbufferDesc.Format) != TypedFormat(outputDesc.Format))
+		{
+			Log::Error("Cannot copy the real frame: back buffer and interpolated output differ in size or format");
+			InvalidateHistory();
+			return NGX_FAIL_INVALID_PARAMETER;
+		}
 		Copy(cmdList, output, OutputState, backbuffer, BackbufferState);
+	}
+
+	if (region)
+	{
+		auto* generated = context->outputs[frameIndex - 1].Get();
+		if (partial)
+		{
+			const D3D12_BOX box{ region->base.x, region->base.y, 0,
+				region->base.x + region->size.x, region->base.y + region->size.y, 1 };
+			Copy(cmdList, output, OutputState, generated, OutputState, &box);
+		}
+		else
+			Copy(cmdList, output, OutputState, generated, OutputState);
+	}
 
 	RecordTiming(start, frameIndex == 1, result);
 	return result == InterpolateResult::Failed ? NGX_FAIL : NGX_SUCCESS;
