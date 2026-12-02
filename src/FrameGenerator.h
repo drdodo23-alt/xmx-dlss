@@ -5,6 +5,7 @@
 
 #include <wrl/client.h>
 
+#include <array>
 #include <chrono>
 #include <memory>
 
@@ -41,13 +42,19 @@ private:
 		bool operator==(const Settings&) const = default;
 	};
 
-	// Copies of a real frame's inputs, XeFG reads them after the game moved on
+	struct CapturedInput
+	{
+		ComPtr<ID3D12Resource> texture;
+		D3D12_RESOURCE_DESC desc{};
+	};
+
+	// Copies of a real frame's inputs, XeFG reads them after the game moves on.
 	struct Frame
 	{
-		ComPtr<ID3D12Resource> backbuffer;
-		ComPtr<ID3D12Resource> hudless;
-		ComPtr<ID3D12Resource> depth;
-		ComPtr<ID3D12Resource> mvecs;
+		CapturedInput backbuffer;
+		CapturedInput hudless;
+		CapturedInput depth;
+		CapturedInput mvecs;
 		xefgd_frame_t data{};
 		bool valid = false;
 	};
@@ -56,6 +63,7 @@ private:
 	{
 		xefgd_handle_t handle = nullptr;
 		ComPtr<ID3D12Resource> outputs[MaxFrames];
+		D3D12_RESOURCE_DESC outputDesc{};
 		xefgd_2d_t outputBases[MaxFrames]{};
 
 		// Ping-ponged between the previous and the current real frame
@@ -80,8 +88,11 @@ private:
 	};
 
 	bool CreateContext();
+	void DiscardPair();
 	void InvalidateHistory();
-	void CaptureRealFrame(ID3D12GraphicsCommandList* cmdList, const NGXParameter& params);
+	bool PrepareCapture(D3D12_RESOURCE_DESC desc, CapturedInput& input, const char* purpose, bool isDepth = false);
+	void CaptureRealFrame(ID3D12GraphicsCommandList* cmdList, const NGXParameter& params,
+		ID3D12Resource* backbuffer, const D3D12_RESOURCE_DESC& outputDesc);
 	InterpolateResult Interpolate(ID3D12GraphicsCommandList* cmdList, D3D12_RESOURCE_DESC outputDesc,
 		uint32_t frameIndex, uint32_t frameCount);
 
@@ -96,6 +107,10 @@ private:
 		uint32_t generated = 0;
 		uint32_t fallback = 0;
 		uint32_t regionChanges = 0;
+		uint32_t inputChanges = 0;
+		uint32_t hudlessMisses = 0;
+		uint32_t deferredContexts = 0;
+		uint32_t batchIntervals = 0;
 		double recordTotalMs = 0.0;
 		double recordMaxMs = 0.0;
 		double batchMinMs = 0.0;
@@ -104,11 +119,15 @@ private:
 
 	void RecordTiming(Clock::time_point start, bool newBatch, InterpolateResult result);
 	Timing timing;
+	std::array<double, 512> recentBatchIntervals{};
 
 	ComPtr<ID3D12Device> device;
 	Settings settings;
 	std::shared_ptr<Context> context;
 	bool createFailed = false; // retried when the settings change
+	uint32_t hudlessChangeFrames = 0;
+	std::array<Clock::time_point, 4> contextAttempts{};
+	size_t nextContextAttempt = 0;
 
 	// The menu path last seen, and the route launches since the context or the path changed. A few generated frames
 	// later they say whether the selected path really runs on tensor cores
